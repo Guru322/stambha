@@ -1060,6 +1060,13 @@ impl NativeBackend {
             idle: IdleProof::Unknown,
             idle_waited: 0,
         };
+        if backend.small_anv_heap() {
+            let block = blocks::block_bytes(backend.snapshot.memory.heaps[0].size, false);
+            (loader.log)(&format!(
+                "ANV shared heap: {} KiB blocks, trim spares on shortage",
+                block >> 10
+            ));
+        }
         // Dropping a partly built backend destroys what was created.
         let kernels = kernels?;
         backend.create_layout(family)?;
@@ -1504,6 +1511,18 @@ impl NativeBackend {
             .adopt_block(block.memory_type, block.mapped, block.memory, block.size);
     }
 
+    /// On a small shared ANV heap, a 64 MiB block per pool pins a large
+    /// part of Linux's page allowance. During Setup on an 8 GiB PC, four
+    /// such blocks held only 91 MiB of placements. Use the pinned system
+    /// block size there, including when planning a deferred allocation.
+    /// A device with separate heaps or dedicated VRAM keeps its policy.
+    fn small_anv_heap(&self) -> bool {
+        self.snapshot.identity.driver_id == DriverId::IntelOpenSourceMesa
+            && self.snapshot.identity.device_type
+                == super::vulkan::PhysicalDeviceType::IntegratedGpu
+            && matches!(self.snapshot.memory.heaps.as_slice(), [heap] if heap.size < 2 << 30)
+    }
+
     /// The memory types a resource of `requirements` may take for
     /// `request`, in order of preference, with their block sizes.
     fn candidates(
@@ -1526,7 +1545,7 @@ impl NativeBackend {
                 let coherent = properties.contains(super::vulkan::MemoryProperties::HOST_COHERENT);
                 Candidate {
                     memory_type: index,
-                    block_bytes: blocks::block_bytes(heap, device_local),
+                    block_bytes: blocks::block_bytes(heap, device_local && !self.small_anv_heap()),
                     atom: if request.mapped && !coherent { atom } else { 1 },
                 }
             })
@@ -3863,6 +3882,21 @@ impl Backend for NativeBackend {
 
     fn memory_blocks(&self) -> MemoryBlocks {
         self.memories.blocks.report()
+    }
+
+    fn trim_spare_blocks(&mut self) -> u64 {
+        if !self.small_anv_heap() {
+            return 0;
+        }
+        let mut source = memory::Allocator {
+            device: &self.device,
+            types: &self.snapshot.memory.types,
+            mappings: &mut self.mappings,
+            zeroing: &mut self.zeroing,
+            mapped: false,
+            dedicated: None,
+        };
+        self.memories.blocks.release_spares(&mut source)
     }
 
     fn whole_memory(&self, memory: Memory) -> bool {

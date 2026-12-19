@@ -51,7 +51,7 @@ use crate::metal::{
     error::{Error, Result},
     shader::Compiler,
     vulkan::{
-        backend::{Backend, BufferAllocation},
+        backend::{Backend, BufferAllocation, Requirements},
         object::{BufferInfo, Image, ImageInfo, Memory, MemoryRequest},
     },
 };
@@ -75,6 +75,9 @@ pub struct Reclaimed {
     pub chunks: u64,
     /// Released objects a bounded retirement had left undestroyed.
     pub released: u64,
+    /// Empty backing blocks returned to the driver. May overlap resource
+    /// bytes above, so never add this to the logical resource total.
+    pub blocks: u64,
     /// The command buffers that finished while the device waited for the
     /// work in flight, and the bytes their retirement freed: released
     /// objects they held back (upload chunks they carried count in
@@ -85,7 +88,11 @@ pub struct Reclaimed {
 
 impl Reclaimed {
     fn any(&self) -> bool {
-        self.recycled != 0 || self.chunks != 0 || self.released != 0 || self.retired_bytes != 0
+        self.recycled != 0
+            || self.chunks != 0
+            || self.released != 0
+            || self.blocks != 0
+            || self.retired_bytes != 0
     }
 
     fn and(self, more: Self) -> Self {
@@ -93,6 +100,7 @@ impl Reclaimed {
             recycled: self.recycled + more.recycled,
             chunks: self.chunks + more.chunks,
             released: self.released + more.released,
+            blocks: self.blocks.saturating_add(more.blocks),
             retired: self.retired + more.retired,
             retired_bytes: self.retired_bytes + more.retired_bytes,
         }
@@ -117,6 +125,56 @@ pub(super) struct Shortage {
     notes: VecDeque<String>,
 }
 
+/// Which check stopped an allocation, or whether it reached the backend.
+/// Keep the original probe, as the heap can change even during a retry.
+#[derive(Clone, Copy)]
+enum Attempt {
+    Cap,
+    Share(crate::share::Check),
+    Unbounded,
+}
+
+impl Attempt {
+    fn blocked(self) -> bool {
+        match self {
+            Self::Cap => true,
+            Self::Share(check) => check.refused(),
+            Self::Unbounded => false,
+        }
+    }
+}
+
+impl core::fmt::Display for Attempt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Cap => f.write_str("test-cap"),
+            Self::Unbounded => f.write_str("backend"),
+            Self::Share(check) => {
+                let path = match (check.past_estimate(), check.past_reserve()) {
+                    (true, true) => "estimate+reserve",
+                    (true, false) => "estimate",
+                    (false, true) => "reserve",
+                    (false, false) => "backend",
+                };
+                write!(
+                    f,
+                    "{path}(linux={}/{} estimate={} taken={} growth={})",
+                    check.state.held, check.state.limit, check.estimate, check.taken, check.growth
+                )
+            }
+        }
+    }
+}
+
+/// Vulkan's required span includes the actual format, mip chain and
+/// driver padding. Alignment constrains the placement offset separately.
+fn requirements(result: Result<Requirements>) -> String {
+    match result {
+        Ok(r) => format!("required={} alignment={}", r.size, r.alignment),
+        Err(_) => String::from("required=unknown"),
+    }
+}
+
 impl<B: Backend, C: Compiler> Device<B, C> {
     /// [`Backend::create_image`], made once more after the device frees
     /// what it keeps for reuse when memory runs out.
@@ -128,7 +186,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // What the image's texels take, for the share's budget: four bytes
         // each, a third more for its levels, by its samples.
         let [width, height, depth] = info.extent;
-        let texels = u64::from(width) * u64::from(height) * u64::from(depth);
+        let texels = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(u64::from(depth));
         let bytes = texels
             .saturating_mul(4 * u64::from(info.array_layers.max(1)))
             .saturating_mul(u64::from(info.samples.bits().max(1)))
@@ -137,11 +197,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.reclaiming(
             bytes,
             |backend| backend.create_image(info, request),
-            || {
+            |backend| {
                 let [width, height, depth] = info.extent;
                 format!(
-                    "a {width}x{height}x{depth} {:?} image of {} levels, {} layers and {:?} samples",
-                    info.format, info.mip_levels, info.array_layers, info.samples
+                    "a {width}x{height}x{depth} {:?} image of {} levels, {} layers and {:?} samples {}",
+                    info.format, info.mip_levels, info.array_layers, info.samples,
+                    requirements(backend.image_requirements(info))
                 )
             },
         )
@@ -156,9 +217,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.reclaiming(
             info.size,
             |backend| backend.create_buffer(info, request),
-            || {
+            |backend| {
                 let place = if request.mapped { "mapped" } else { "device" };
-                format!("a {place} buffer of {} bytes", info.size)
+                format!(
+                    "a {place} buffer of {} bytes {}",
+                    info.size,
+                    requirements(backend.buffer_requirements(info))
+                )
             },
         )
     }
@@ -173,7 +238,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.reclaiming(
             bytes,
             |backend| backend.allocate_memory(bytes, request, memory_types),
-            || format!("heap memory of {bytes} bytes"),
+            |_| format!("heap memory of {bytes} bytes"),
         )
     }
 
@@ -181,9 +246,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         &mut self,
         bytes: u64,
         mut make: impl FnMut(&mut B) -> Result<T>,
-        what: impl FnOnce() -> String,
+        what: impl FnOnce(&mut B) -> String,
     ) -> Result<T> {
-        let first = if self.over_cap() || self.share_refuses(bytes) {
+        let initial = self.attempt(bytes);
+        let first = if initial.blocked() {
             Err(Error::OutOfMemory)
         } else {
             make(&mut self.backend)
@@ -192,13 +258,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return first;
         }
         let mut reclaimed = self.reclaim()?;
-        let mut made = if reclaimed.any() && self.would_hold(bytes) {
+        let retry = reclaimed.any().then(|| self.attempt(bytes));
+        let mut made = if retry.is_some_and(|check| !check.blocked()) {
             make(&mut self.backend)
         } else {
             first
         };
         // Still short: what the work in flight holds back, once it is done.
-        let mut saved = false;
+        let mut after_retirement = None;
         if matches!(made, Err(Error::OutOfMemory)) && !self.host_call_withdrawn() {
             let retired = match self.memory_waits() {
                 true => self.retire_in_flight(0),
@@ -207,35 +274,46 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             if retired.retired != 0 {
                 let more = retired.and(self.reclaim()?);
                 reclaimed = reclaimed.and(more);
-                if more.any() && self.would_hold(bytes) {
+                after_retirement = more.any().then(|| self.attempt(bytes));
+                if after_retirement.is_some_and(|check| !check.blocked()) {
                     made = make(&mut self.backend);
-                    saved = made.is_ok();
                 }
             }
         }
         if matches!(made, Err(Error::OutOfMemory)) && self.defer_for_memory() {
             return made;
         }
-        let what = what();
-        match saved {
-            true => self.note_saved(&what, reclaimed),
+        // Query the backend for sizes only on the rate-limited notes.
+        let describe = |backend: &mut B| {
+            let last = retry.map_or_else(|| String::from("none"), |check| format!("{check}"));
+            let retired = after_retirement
+                .map_or_else(String::new, |check| format!(" after_retirement={check}"));
+            (
+                what(backend),
+                format!(
+                    "budget_bytes={bytes} first={initial} retry={last}{retired} spare_freed={}",
+                    reclaimed.blocks
+                ),
+            )
+        };
+        match after_retirement.is_some() && made.is_ok() {
+            true => self.note_saved(describe, reclaimed),
             false => {
                 let outcome = match &made {
                     Ok(_) => "succeeded",
+                    Err(Error::OutOfMemory)
+                        if after_retirement.or(retry).is_some_and(Attempt::blocked) =>
+                    {
+                        "was blocked before the backend"
+                    }
                     Err(Error::OutOfMemory) => "failed",
                     // Left to a job outside the turn: the call runs again.
                     Err(_) => "was left to the call's next run",
                 };
-                self.note_shortage(&what, reclaimed, outcome);
+                self.note_shortage(describe, reclaimed, outcome);
             }
         }
         made
-    }
-
-    /// Whether neither a test build's cap nor the share refuses an
-    /// allocation of `bytes`.
-    fn would_hold(&mut self, bytes: u64) -> bool {
-        !self.over_cap() && !self.share_refuses(bytes)
     }
 
     /// Whether the call served now is made again when memory is short.
@@ -322,13 +400,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.guest_bytes().saturating_sub(self.imported.bytes())
     }
 
-    /// Whether an integrated GPU's share of RAM would not hold an
-    /// allocation of `bytes` ([`super::share::refuses`]).
-    fn share_refuses(&mut self, bytes: u64) -> bool {
+    /// Check the same limits for the initial allocation and each retry.
+    fn attempt(&mut self, bytes: u64) -> Attempt {
+        if self.over_cap() {
+            return Attempt::Cap;
+        }
         let own = self.own_bytes();
         self.share
             .as_mut()
-            .is_some_and(|budget| budget.refuses(own, bytes))
+            .and_then(|budget| budget.check(own, bytes))
+            .map_or(Attempt::Unbounded, Attempt::Share)
     }
 
     /// Tells the share that submission `serial` went to the GPU.
@@ -409,10 +490,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.trim_recycled(0, 0)?;
         let chunks = self.drop_free_chunks();
         let released = self.destroy_released();
+        // A refusal at the share never gets to the backend allocator's
+        // own empty-block retry. Let the share see any pages returned,
+        // without presuming a driver free returned them synchronously.
+        let blocks = if self.share.is_some() && !self.lost {
+            self.backend.trim_spare_blocks()
+        } else {
+            0
+        };
         Ok(Reclaimed {
             recycled,
             chunks,
             released,
+            blocks,
             ..Reclaimed::default()
         })
     }
@@ -439,12 +529,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         bytes
     }
 
-    fn note_shortage(&mut self, what: &str, reclaimed: Reclaimed, made: &str) {
+    fn note_shortage(
+        &mut self,
+        describe: impl FnOnce(&mut B) -> (String, String),
+        reclaimed: Reclaimed,
+        made: &str,
+    ) {
         self.shortage.count += 1;
         let count = self.shortage.count;
         if !count.is_power_of_two() || self.shortage.notes.len() >= NOTES {
             return;
         }
+        let (what, details) = describe(&mut self.backend);
         let mib = |bytes: u64| bytes >> 20;
         let waited = match reclaimed.retired {
             0 => String::new(),
@@ -466,13 +562,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let driver = self.driver_heaps();
         self.shortage.notes.push_back(format!(
             "OUT OF MEMORY {count}: {what} failed; {outcome}; the device holds allocated={}M \
-             deferred={}M behind {} command buffers recycled={}M chunks={}M; {driver}{}",
+             deferred={}M behind {} command buffers recycled={}M chunks={}M; {driver}{}; {details} reserved={} placed={} own_bytes={}",
             mib(held.allocated),
             mib(held.deferred_bytes),
             held.in_flight,
             mib(held.recycled.bytes),
             mib(held.chunks.bytes),
             self.share_note(),
+            held.blocks.block_bytes, held.blocks.placed_bytes, self.own_bytes(),
         ));
     }
 
@@ -480,20 +577,25 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// ([`Self::retire_in_flight`]), among the shortages too, and notes the
     /// first and each power of two after: what was made, what the wait and
     /// the freeing gave, and what the device holds now.
-    fn note_saved(&mut self, what: &str, reclaimed: Reclaimed) {
+    fn note_saved(
+        &mut self,
+        describe: impl FnOnce(&mut B) -> (String, String),
+        reclaimed: Reclaimed,
+    ) {
         self.shortage.count += 1;
         self.shortage.saved += 1;
         let saved = self.shortage.saved;
         if !saved.is_power_of_two() || self.shortage.notes.len() >= NOTES {
             return;
         }
+        let (what, details) = describe(&mut self.backend);
         let mib = |bytes: u64| bytes >> 20;
         let held = self.memory();
         self.shortage.notes.push_back(format!(
             "OUT OF MEMORY AVERTED {saved}: {what} was made once the GPU finished {} command \
              buffers, whose retirement freed {}M, and the device freed recycled={}M chunks={}M \
              released={}M; the device holds allocated={}M deferred={}M behind {} command \
-             buffers{}",
+             buffers{}; {details}",
             reclaimed.retired,
             mib(reclaimed.retired_bytes),
             mib(reclaimed.recycled),

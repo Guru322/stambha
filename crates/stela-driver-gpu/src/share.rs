@@ -120,9 +120,14 @@ impl Budget {
     /// the device holding `guest` bytes of its own ([`refuses`]). The first
     /// asks the share's state is the base the growth starts from.
     pub fn refuses(&mut self, guest: u64, request: u64) -> bool {
-        let Some(state) = (self.probe)() else {
-            return false;
-        };
+        self.check(guest, request)
+            .is_some_and(|check| check.refused())
+    }
+
+    /// Keep the values that actually decided an allocation. A probe after
+    /// cache eviction or a driver call can already see a different limit.
+    pub(crate) fn check(&mut self, guest: u64, request: u64) -> Option<Check> {
+        let state = (self.probe)()?;
         if let Some(mark) = &mut self.mark {
             mark.guest = mark.guest.min(guest);
         }
@@ -130,7 +135,7 @@ impl Budget {
             held: state.held,
             guest,
         });
-        refuses(state, base, self.settled, guest, request)
+        Some(check(state, base, self.settled, guest, request))
     }
 }
 
@@ -209,13 +214,53 @@ pub fn refuses(
     guest: u64,
     request: u64,
 ) -> bool {
-    let estimate = base
-        .held
-        .saturating_add(growth(guest.saturating_sub(base.guest)));
-    let past = |pages: u64, kept: u64| {
-        pages.saturating_add(growth(request)).saturating_add(kept) > state.limit
-    };
-    past(estimate, margin(state.limit)) || past(taken(state, settled, guest), reserve(state.limit))
+    check(state, base, settled, guest, request).refused()
+}
+
+/// Both bounds on Linux's pages, before the request's estimated growth.
+#[derive(Clone, Copy)]
+pub(crate) struct Check {
+    pub state: ShareState,
+    pub estimate: u64,
+    pub taken: u64,
+    pub growth: u64,
+}
+
+impl Check {
+    pub fn past_estimate(self) -> bool {
+        self.estimate
+            .saturating_add(self.growth)
+            .saturating_add(margin(self.state.limit))
+            > self.state.limit
+    }
+
+    pub fn past_reserve(self) -> bool {
+        self.taken
+            .saturating_add(self.growth)
+            .saturating_add(reserve(self.state.limit))
+            > self.state.limit
+    }
+
+    pub fn refused(self) -> bool {
+        self.past_estimate() || self.past_reserve()
+    }
+}
+
+fn check(
+    state: ShareState,
+    base: Base,
+    settled: Option<Settled>,
+    guest: u64,
+    request: u64,
+) -> Check {
+    Check {
+        state,
+        estimate: base
+            .held
+            .saturating_add(growth(guest.saturating_sub(base.guest))),
+        taken: taken(state, settled, guest),
+        growth: growth(request),
+    }
 }
 
 #[cfg(test)]

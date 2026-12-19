@@ -573,6 +573,20 @@ fn note(text: &str) {
             heap.total >> 20,
             heap.peak >> 20
         ));
+        if text.starts_with("OUT OF MEMORY") {
+            // Match the uncarved room used by share_state. Live bytes
+            // alone would count holes and free slots inside slabs.
+            let room = heap.total.saturating_sub(heap.carved);
+            let runs = crate::native_memory::SOURCE.run_usage();
+            output::arguments(format_args!(
+                "GPU OOM HEAP carved={} room={} largest={} arena_idle={} share={}\n",
+                heap.carved,
+                room,
+                heap.largest,
+                runs.arena_bytes.saturating_sub(runs.used),
+                crate::native_memory::gpu_share(),
+            ));
+        }
         report_peaks();
     }
 }
